@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Trace — Agent Session Analyzer</title>
+<link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+
+</head>
+<body>
+<div class="app">
+  <aside class="sidebar">
+    <div class="brand"><div class="brand-mark">↗</div><div><div class="brand-title">Trace</div><div class="brand-sub">Agent session archive</div></div></div>
+    <div class="side-label">Sources · <span id="session-count">0</span></div>
+    <div class="source-nav"><button class="source-pill active" data-source="all">All</button><button class="source-pill" data-source="Codex">Codex</button><button class="source-pill" data-source="Claude Code">Claude</button></div>
+    <div id="session-list" class="session-list"><div class="loading">Scanning local stores…</div></div>
+    <div class="side-footer"><span>LOCAL ONLY</span><span id="scan-time">—</span></div>
+  </aside>
+  <main class="content">
+    <div class="topbar"><div class="crumb"><strong>Trace</strong><span>/</span><span>Session overview</span></div><div class="top-actions"><button id="refresh" class="icon-btn" title="Refresh sessions" aria-label="Refresh sessions">↻</button></div></div>
+    <div id="app-root"><div class="loading">Loading session index…</div></div>
+  </main>
+</div>
+<script src="{{ url_for('static', filename='app.js') }}"></script>
+
+</body>
+</html>

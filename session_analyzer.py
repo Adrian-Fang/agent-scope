@@ -1,0 +1,578 @@
+#!/usr/bin/env python3
+"""Agent Session Analyzer: a dependency-free local session browser.
+
+The first version intentionally keeps the storage layer small. It discovers
+JSONL sessions written by Codex and Claude Code, normalizes the useful event
+shapes, and keeps every unrecognized record available as raw JSON.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import html
+import json
+import os
+import re
+import sys
+from datetime import datetime, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any, Iterable
+from urllib.parse import parse_qs, urlparse
+
+
+HOME = Path.home()
+DEFAULT_PORT = 8765
+MAX_EVENTS = 4000
+
+
+def iso_now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def parse_time(value: Any) -> str | None:
+    if value is None:
+        return None
+    if isinstance(value, (int, float)):
+        # Codex uses seconds in a few payloads, milliseconds in others.
+        if value > 100_000_000_000:
+            value /= 1000
+        try:
+            return datetime.fromtimestamp(value, timezone.utc).isoformat()
+        except (OverflowError, OSError, ValueError):
+            return None
+    text = str(value).strip()
+    if not text:
+        return None
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(text)
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        return parsed.astimezone(timezone.utc).isoformat()
+    except ValueError:
+        return None
+
+
+def compact_text(value: Any, limit: int = 420) -> str:
+    """Turn nested message content into readable text without losing data."""
+    if value is None:
+        return ""
+    if isinstance(value, str):
+        text = value
+    elif isinstance(value, (int, float, bool)):
+        text = str(value)
+    elif isinstance(value, list):
+        parts = [compact_text(item, limit) for item in value]
+        text = "\n".join(part for part in parts if part)
+    elif isinstance(value, dict):
+        if isinstance(value.get("text"), str):
+            text = value["text"]
+        elif isinstance(value.get("content"), (str, list)):
+            text = compact_text(value["content"], limit)
+        elif isinstance(value.get("output"), (str, list, dict)):
+            text = compact_text(value["output"], limit)
+        else:
+            text = json.dumps(value, ensure_ascii=False, indent=2, default=str)
+    else:
+        text = str(value)
+    text = text.replace("\x00", "").strip()
+    if len(text) > limit:
+        return text[:limit].rstrip() + " …"
+    return text
+
+
+def full_text(value: Any) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, str):
+        return value.replace("\x00", "")
+    if isinstance(value, list):
+        return "\n".join(filter(None, (full_text(item) for item in value)))
+    if isinstance(value, dict):
+        for key in ("text", "output", "content", "message", "result"):
+            if key in value and isinstance(value[key], (str, list, dict)):
+                result = full_text(value[key])
+                if result:
+                    return result
+        return json.dumps(value, ensure_ascii=False, indent=2, default=str)
+    return str(value)
+
+
+def provider_for(path: Path) -> str:
+    path_text = str(path)
+    if ".codex" in path_text or "archived_sessions" in path_text:
+        return "Codex"
+    if ".claude" in path_text or "claude" in path_text.lower():
+        return "Claude Code"
+    return "Copilot"
+
+
+def discover_paths() -> list[Path]:
+    """Discover known JSONL stores; SESSION_ROOTS can add local test stores."""
+    roots: list[Path] = [
+        HOME / ".codex" / "archived_sessions",
+        HOME / ".codex" / "sessions",
+        HOME / ".claude" / "projects",
+        HOME / ".config" / "github-copilot",
+        HOME / "Library" / "Application Support" / "Code" / "User" / "globalStorage" / "github.copilot-chat",
+    ]
+    extra = os.environ.get("SESSION_ROOTS", "")
+    if extra:
+        roots.extend(Path(item).expanduser() for item in extra.split(os.pathsep) if item.strip())
+
+    paths: set[Path] = set()
+    for root in roots:
+        try:
+            if not root.exists():
+                continue
+            if root.is_file() and root.suffix.lower() in {".jsonl", ".json"}:
+                paths.add(root)
+                continue
+            for path in root.rglob("*"):
+                if path.is_file() and path.suffix.lower() in {".jsonl", ".json"}:
+                    # Ignore editor databases and package files. JSONL is the
+                    # primary format; JSON is opt-in only under a session-like name.
+                    if path.suffix.lower() == ".json" and not any(
+                        marker in path.name.lower() for marker in ("session", "chat", "conversation")
+                    ):
+                        continue
+                    paths.add(path)
+        except (OSError, PermissionError):
+            continue
+    return sorted(paths, key=lambda item: item.stat().st_mtime if item.exists() else 0, reverse=True)
+
+
+def safe_json(value: Any) -> Any:
+    try:
+        json.dumps(value)
+        return value
+    except (TypeError, ValueError):
+        return json.loads(json.dumps(value, default=str))
+
+
+def preview_value(value: Any, depth: int = 0) -> Any:
+    """Clip strings/containers before serializing them (important for prompts)."""
+    if isinstance(value, str):
+        return value if len(value) <= 5000 else value[:5000] + " …"
+    if depth > 4:
+        return compact_text(value, 1000)
+    if isinstance(value, dict):
+        items = list(value.items())
+        result = {str(key): preview_value(item, depth + 1) for key, item in items[:80]}
+        if len(items) > 80:
+            result["_more_keys"] = len(items) - 80
+        return result
+    if isinstance(value, list):
+        result = [preview_value(item, depth + 1) for item in value[:40]]
+        if len(value) > 40:
+            result.append(f"… {len(value) - 40} more items")
+        return result
+    return safe_json(value)
+
+
+def trim_for_ui(value: Any, limit: int = 24000) -> Any:
+    """Keep raw context useful without putting multi-megabyte prompts in the UI."""
+    normalized = preview_value(value)
+    try:
+        serialized = json.dumps(normalized, ensure_ascii=False, default=str)
+    except (TypeError, ValueError):
+        return str(normalized)[:limit]
+    if len(serialized) <= limit:
+        return normalized
+    return {
+        "_truncated": True,
+        "_note": "Original payload was clipped for the viewer.",
+        "_preview": serialized[:limit] + " …",
+    }
+
+
+def event_timestamp(record: dict[str, Any]) -> str | None:
+    for key in ("timestamp", "created_at", "updated_at", "time"):
+        if key in record:
+            parsed = parse_time(record[key])
+            if parsed:
+                return parsed
+    payload = record.get("payload")
+    if isinstance(payload, dict):
+        for key in ("timestamp", "started_at", "ended_at", "created_at"):
+            parsed = parse_time(payload.get(key))
+            if parsed:
+                return parsed
+    return None
+
+
+def content_blocks(message: Any) -> list[dict[str, Any]]:
+    if isinstance(message, dict):
+        content = message.get("content", message)
+    else:
+        content = message
+    if isinstance(content, list):
+        return [item for item in content if isinstance(item, dict)]
+    if isinstance(content, dict):
+        return [content]
+    return []
+
+
+def record_text(record: dict[str, Any]) -> str:
+    payload = record.get("payload", record)
+    if isinstance(payload, dict):
+        if "message" in payload:
+            return full_text(payload["message"])
+        if "content" in payload:
+            return full_text(payload["content"])
+        for key in ("command", "cmd", "text", "output", "result"):
+            if payload.get(key) is not None:
+                return full_text(payload[key])
+    if "message" in record:
+        return full_text(record["message"])
+    return ""
+
+
+def new_event(kind: str, label: str, record: dict[str, Any], *, role: str = "", text: str = "",
+              detail: Any = None, event_time: str | None = None) -> dict[str, Any]:
+    return {
+        "kind": kind,
+        "label": label,
+        "role": role,
+        "timestamp": event_time or event_timestamp(record),
+        "text": text,
+        "detail": trim_for_ui(detail) if detail is not None else None,
+        # Message bodies already carry their useful text. Full raw payloads
+        # are retained for unknown/meta records, where preservation matters.
+        "raw": trim_for_ui(record) if kind in {"unknown", "meta"} else None,
+    }
+
+
+def parse_claude(record: dict[str, Any]) -> list[dict[str, Any]]:
+    record_type = str(record.get("type", "unknown"))
+    timestamp = event_timestamp(record)
+    if record_type in {"queue-operation", "file-history-snapshot"}:
+        return [new_event("meta", record_type.replace("-", " "), record, detail=record, event_time=timestamp)]
+    if record_type == "user":
+        message = record.get("message", {})
+        events: list[dict[str, Any]] = []
+        blocks = content_blocks(message)
+        block_text = []
+        for block in blocks:
+            block_type = block.get("type")
+            if block_type == "tool_result":
+                events.append(new_event("tool_output", "Tool output", record,
+                                        text=full_text(block.get("content", block.get("output"))),
+                                        detail=block, event_time=timestamp))
+            elif block_type == "text":
+                block_text.append(full_text(block.get("text", "")))
+        if block_text or not blocks:
+            events.insert(0, new_event("user", "User message", record, role="user",
+                                       text="\n".join(filter(None, block_text)) or full_text(message),
+                                       detail=message if not block_text else None, event_time=timestamp))
+        return events
+    if record_type == "assistant":
+        message = record.get("message", {})
+        events = []
+        text_parts = []
+        for block in content_blocks(message):
+            block_type = block.get("type")
+            if block_type == "tool_use":
+                name = block.get("name") or "tool"
+                events.append(new_event("tool_call", f"Tool call · {name}", record, role="assistant",
+                                        text=compact_text(block.get("input")), detail=block, event_time=timestamp))
+            elif block_type == "text":
+                text_parts.append(full_text(block.get("text", "")))
+        if text_parts or not events:
+            events.insert(0, new_event("assistant", "Assistant response", record, role="assistant",
+                                       text="\n".join(filter(None, text_parts)) or full_text(message),
+                                       detail=message if not text_parts else None, event_time=timestamp))
+        return events
+    if record_type in {"progress", "system"}:
+        text = record_text(record)
+        return [new_event("execution" if "command" in text.lower() else "meta", record_type.title(),
+                          record, text=text, detail=record, event_time=timestamp)]
+    return [new_event("unknown", record_type or "unknown event", record,
+                      text=record_text(record), detail=record, event_time=timestamp)]
+
+
+def parse_codex(record: dict[str, Any]) -> list[dict[str, Any]]:
+    outer_type = str(record.get("type", "unknown"))
+    payload = record.get("payload")
+    timestamp = event_timestamp(record)
+    if outer_type == "session_meta":
+        return [new_event("meta", "Session metadata", record, detail=payload or record, event_time=timestamp)]
+    if outer_type == "turn_context":
+        return [new_event("meta", "Turn context", record, detail=payload or record, event_time=timestamp)]
+    if outer_type == "event_msg" and isinstance(payload, dict):
+        payload_type = str(payload.get("type", "event"))
+        command = payload.get("command") or payload.get("cmd") or payload.get("command_line")
+        if "exec" in payload_type or command:
+            return [new_event("execution", payload_type.replace("_", " "), record,
+                              text=full_text(command or payload.get("output") or payload),
+                              detail=payload, event_time=timestamp)]
+        if payload_type in {"task_started", "task_complete", "turn_aborted", "token_count"}:
+            return [new_event("meta", payload_type.replace("_", " "), record,
+                              text=record_text(record), detail=payload, event_time=timestamp)]
+        return [new_event("unknown", f"event · {payload_type}", record,
+                          text=record_text(record), detail=payload, event_time=timestamp)]
+    if outer_type == "response_item" and isinstance(payload, dict):
+        payload_type = str(payload.get("type", "response"))
+        if payload_type in {"message", "assistant_message"}:
+            role = str(payload.get("role", "assistant"))
+            kind = "user" if role == "user" else "assistant" if role == "assistant" else "meta"
+            content = payload.get("content", "")
+            text = full_text(content)
+            return [new_event(kind, f"{role.title()} message", record, role=role, text=text,
+                              detail=payload if not text else None, event_time=timestamp)]
+        if payload_type in {"function_call", "custom_tool_call", "tool_call"}:
+            name = payload.get("name") or payload.get("function", "tool")
+            arguments = payload.get("arguments", payload.get("input", payload.get("command", "")))
+            return [new_event("tool_call", f"Tool call · {name}", record,
+                              text=compact_text(arguments), detail=payload, event_time=timestamp)]
+        if payload_type in {"function_call_output", "custom_tool_call_output", "tool_output"}:
+            output = payload.get("output", payload.get("result", payload))
+            return [new_event("tool_output", "Tool output", record,
+                              text=full_text(output), detail=payload, event_time=timestamp)]
+        if payload_type in {"reasoning", "summary"}:
+            return [new_event("assistant", payload_type.title(), record, role="assistant",
+                              text=full_text(payload.get("summary") or payload.get("text") or payload),
+                              detail=payload, event_time=timestamp)]
+        return [new_event("unknown", f"response · {payload_type}", record,
+                          text=record_text(record), detail=payload, event_time=timestamp)]
+    if outer_type in {"response_item", "event_msg"}:
+        return [new_event("unknown", outer_type, record, text=record_text(record), detail=payload,
+                          event_time=timestamp)]
+    return [new_event("unknown", outer_type or "unknown event", record,
+                      text=record_text(record), detail=record, event_time=timestamp)]
+
+
+def read_records(path: Path) -> Iterable[dict[str, Any]]:
+    try:
+        with path.open("r", encoding="utf-8", errors="replace") as handle:
+            for line in handle:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    value = json.loads(line)
+                    if isinstance(value, dict):
+                        yield value
+                except json.JSONDecodeError:
+                    yield {"type": "invalid_json", "raw_line": line[:20000]}
+    except (OSError, UnicodeError):
+        return
+
+
+def extract_strings(value: Any) -> Iterable[str]:
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, dict):
+        for item in value.values():
+            yield from extract_strings(item)
+    elif isinstance(value, list):
+        for item in value:
+            yield from extract_strings(item)
+
+
+FILE_RE = re.compile(
+    r"(?<![\w])(?:/(?:Users|home|private|tmp|var)[^\s'\"`,;<>]+|(?:[\w.-]+/)+[\w.-]+\.(?:py|js|jsx|ts|tsx|json|md|css|html|sql|sh|yaml|yml|toml|go|rs|java|rb|swift|vue|svelte))(?![\w])"
+)
+COMMAND_RE = re.compile(r"(?:^|\s)(?P<command>(?:\$\s*)?(?:git|npm|pnpm|yarn|bun|python(?:3)?|pytest|pip|uv|node|curl|docker|make|cargo|go|find|rg|grep|sed|awk|ls|cd|mkdir|touch|cp|mv|rm)\b[^\n]*)", re.I)
+
+
+def normalize_path(value: str) -> str:
+    value = value.strip().strip("`'\"()[]{}")
+    value = value.rstrip(".,:;")
+    return value
+
+
+def signals_for(events: list[dict[str, Any]]) -> dict[str, list[str]]:
+    referenced: set[str] = set()
+    modified: set[str] = set()
+    commands: list[str] = []
+    for event in events:
+        haystack = "\n".join(filter(None, [event.get("text", ""), full_text(event.get("detail")), full_text(event.get("raw"))]))
+        for match in FILE_RE.findall(haystack):
+            path = normalize_path(match)
+            if len(path) > 2:
+                referenced.add(path)
+        if event["kind"] == "execution":
+            command_text = event.get("text", "").strip()
+            if command_text and command_text not in commands:
+                commands.append(command_text[:500])
+        else:
+            for match in COMMAND_RE.finditer(event.get("text", "")):
+                command = match.group("command").strip()
+                if command not in commands:
+                    commands.append(command[:500])
+        detail_text = full_text(event.get("detail")).lower()
+        is_write = any(marker in detail_text for marker in ("edit", "write", "apply_patch", "patch", "delete", "replace", "create"))
+        if event["kind"] in {"tool_call", "execution"} and is_write:
+            for match in FILE_RE.findall(haystack):
+                modified.add(normalize_path(match))
+    return {
+        "referenced_files": sorted(item for item in referenced if item),
+        "modified_files": sorted(item for item in modified if item),
+        "commands": commands[:100],
+    }
+
+
+def session_id(path: Path) -> str:
+    return hashlib.sha1(str(path).encode("utf-8")).hexdigest()[:16]
+
+
+def make_name(provider: str, path: Path, records: list[dict[str, Any]]) -> str:
+    if provider == "Codex":
+        for record in records[:20]:
+            if record.get("type") == "session_meta":
+                cwd = record.get("payload", {}).get("cwd") if isinstance(record.get("payload"), dict) else ""
+                if cwd:
+                    return Path(cwd).name or cwd
+    if provider == "Claude Code":
+        project = path.parent.name
+        if project and project not in {"projects", "claude"}:
+            return project.replace("-Users-", "").replace("-", " / ")
+    for record in records:
+        text = record_text(record).strip()
+        if text:
+            text = re.sub(r"<[^>]+>", "", text).strip()
+            return (text[:58].rstrip() + " …") if len(text) > 58 else text
+    return path.stem.replace("rollout-", "")
+
+
+def parse_session(path: Path, include_events: bool = True) -> dict[str, Any]:
+    provider = provider_for(path)
+    events: list[dict[str, Any]] = []
+    parser = parse_codex if provider == "Codex" else parse_claude
+    first_records: list[dict[str, Any]] = []
+    record_count = 0
+    summary_event_count = 0
+    summary_counts: dict[str, int] = {}
+    for record in read_records(path):
+        record_count += 1
+        if len(first_records) < 20:
+            first_records.append(record)
+        parsed_events = parser(record)
+        summary_event_count += len(parsed_events)
+        for event in parsed_events:
+            summary_counts[event["kind"]] = summary_counts.get(event["kind"], 0) + 1
+        if not include_events:
+            # Summaries need counts and light signal extraction, not payloads.
+            for event in parsed_events:
+                event["detail"] = compact_text(event.get("detail"), 1000) if event.get("detail") else None
+                event["raw"] = None
+        if len(events) < MAX_EVENTS:
+            events.extend(parsed_events[:MAX_EVENTS - len(events)])
+
+    timestamps = [item["timestamp"] for item in events if item.get("timestamp")]
+    stat = path.stat()
+    created = min(timestamps) if timestamps else datetime.fromtimestamp(stat.st_ctime, timezone.utc).isoformat()
+    updated = max(timestamps) if timestamps else datetime.fromtimestamp(stat.st_mtime, timezone.utc).isoformat()
+    # A file can be copied after a session ends, so mtime is a useful fallback,
+    # but never move a parsed event's timestamp backwards.
+    file_updated = datetime.fromtimestamp(stat.st_mtime, timezone.utc).isoformat()
+    if file_updated > updated:
+        updated = file_updated
+
+    counts = {"user": 0, "assistant": 0, "tool_call": 0, "tool_output": 0, "execution": 0, "unknown": 0, "meta": 0}
+    counts.update(summary_counts)
+    signals = signals_for(events)
+    result = {
+        "id": session_id(path),
+        "name": make_name(provider, path, first_records),
+        "provider": provider,
+        "path": str(path),
+        "created_at": created,
+        "updated_at": updated,
+        "size": stat.st_size,
+        "record_count": record_count,
+        "event_count": summary_event_count,
+        "truncated": summary_event_count > len(events),
+        "counts": counts,
+        **signals,
+    }
+    if include_events:
+        result["events"] = [
+            {**event, "id": index}
+            for index, event in enumerate(events)
+        ]
+    return result
+
+
+def quick_session_summary(path: Path) -> dict[str, Any]:
+    """Build the sidebar index without decoding large prompt payloads."""
+    provider = provider_for(path)
+    stat = path.stat()
+    first_records: list[dict[str, Any]] = []
+    record_count = 0
+    counts = {"user": 0, "assistant": 0, "tool_call": 0, "tool_output": 0, "execution": 0, "unknown": 0, "meta": 0}
+    try:
+        with path.open("rb") as handle:
+            for raw_line in handle:
+                record_count += 1
+                if len(first_records) < 20:
+                    try:
+                        record = json.loads(raw_line)
+                        if isinstance(record, dict):
+                            first_records.append(record)
+                    except (json.JSONDecodeError, UnicodeDecodeError):
+                        pass
+                if provider == "Claude Code":
+                    if b'"type":"user"' in raw_line:
+                        counts["user"] += 1
+                    elif b'"type":"assistant"' in raw_line:
+                        counts["assistant"] += 1
+                    if b'"tool_use"' in raw_line:
+                        counts["tool_call"] += 1
+                    if b'"tool_result"' in raw_line:
+                        counts["tool_output"] += 1
+                elif provider == "Codex":
+                    if b'"type":"response_item"' in raw_line:
+                        if b'"type":"message"' in raw_line:
+                            role_key = b'"role":"user"'
+                            counts["user" if role_key in raw_line else "assistant"] += 1
+                        elif any(item in raw_line for item in (b'"function_call"', b'"custom_tool_call"', b'"tool_call"')):
+                            counts["tool_call"] += 1
+                        elif any(item in raw_line for item in (b'"function_call_output"', b'"custom_tool_call_output"', b'"tool_output"')):
+                            counts["tool_output"] += 1
+                    if b'"type":"event_msg"' in raw_line and b'"exec' in raw_line:
+                        counts["execution"] += 1
+    except (OSError, UnicodeError):
+        pass
+    timestamps = [event_timestamp(record) for record in first_records]
+    timestamps = [item for item in timestamps if item]
+    created = min(timestamps) if timestamps else datetime.fromtimestamp(stat.st_ctime, timezone.utc).isoformat()
+    updated = max(datetime.fromtimestamp(stat.st_mtime, timezone.utc).isoformat(), max(timestamps, default=created))
+    return {
+        "id": session_id(path),
+        "name": make_name(provider, path, first_records),
+        "provider": provider,
+        "path": str(path),
+        "created_at": created,
+        "updated_at": updated,
+        "size": stat.st_size,
+        "record_count": record_count,
+        "event_count": sum(counts.values()),
+        "truncated": False,
+        "counts": counts,
+        "referenced_files": [],
+        "modified_files": [],
+        "commands": [],
+    }
+
+
+def list_sessions() -> list[dict[str, Any]]:
+    sessions = []
+    for path in discover_paths():
+        try:
+            summary = quick_session_summary(path)
+            sessions.append(summary)
+        except (OSError, ValueError, KeyError):
+            continue
+    return sessions
+
+
+def build_index() -> dict[str, Path]:
+    return {session_id(path): path for path in discover_paths()}
+
+
+
