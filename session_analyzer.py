@@ -211,6 +211,35 @@ def event_timestamp(record: dict[str, Any]) -> str | None:
     return None
 
 
+RAW_TIMESTAMP_RE = re.compile(rb'"(?:timestamp|created_at|updated_at|time)"\s*:\s*(?:"([^"]+)"|(-?\d+(?:\.\d+)?))')
+ACTIVE_EVENT_GAP_SECONDS = 10 * 60
+
+
+def timestamp_from_raw_line(raw_line: bytes) -> str | None:
+    for match in RAW_TIMESTAMP_RE.finditer(raw_line):
+        raw_value = match.group(1) or match.group(2)
+        if raw_value:
+            parsed = parse_time(raw_value.decode("utf-8", errors="replace"))
+            if parsed:
+                return parsed
+    return None
+
+
+def active_work_seconds(timestamps: Iterable[str]) -> int:
+    instants: set[datetime] = set()
+    for value in timestamps:
+        parsed = parse_time(value)
+        if not parsed:
+            continue
+        try:
+            instants.add(datetime.fromisoformat(parsed))
+        except ValueError:
+            continue
+    ordered = sorted(instants)
+    return round(sum(min((later - earlier).total_seconds(), ACTIVE_EVENT_GAP_SECONDS)
+                     for earlier, later in zip(ordered, ordered[1:])))
+
+
 def content_blocks(message: Any) -> list[dict[str, Any]]:
     if isinstance(message, dict):
         content = message.get("content", message)
@@ -361,7 +390,147 @@ def metadata_from_record(record: dict[str, Any]) -> dict[str, str]:
         "origin": payload.get("originator") or record.get("entrypoint") or "",
         "source": payload.get("source") or record.get("source") or "",
     }
-    return {key: str(value) for key, value in values.items() if value}
+    return {
+        key: str(value)
+        for key, value in values.items()
+        if value and isinstance(value, (str, int, float, bool))
+    }
+
+
+def subagent_from_record(record: dict[str, Any]) -> dict[str, Any]:
+    """Extract Codex sub-agent metadata across known nesting variants."""
+    def find(value: Any, depth: int = 0) -> dict[str, Any] | None:
+        if depth > 4 or not isinstance(value, dict):
+            return None
+        candidate = value.get("subagent")
+        if isinstance(candidate, dict):
+            spawn = candidate.get("thread_spawn")
+            if isinstance(spawn, dict):
+                return spawn
+            if any(key in candidate for key in (
+                "parent_thread_id", "depth", "agent_path", "agent_nickname", "agent_role", "role",
+            )):
+                return candidate
+        thread_spawn = value.get("thread_spawn")
+        if isinstance(thread_spawn, dict):
+            return thread_spawn
+        for key in ("payload", "metadata", "info", "source"):
+            found = find(value.get(key), depth + 1)
+            if found:
+                return found
+        return None
+
+    spawn = find(record)
+    if not spawn:
+        return {}
+
+    info: dict[str, Any] = {}
+    parent_thread_id = spawn.get("parent_thread_id") or spawn.get("parentThreadId")
+    if parent_thread_id:
+        info["parent_thread_id"] = str(parent_thread_id)
+    raw_depth = spawn.get("depth")
+    if raw_depth is not None:
+        try:
+            info["depth"] = max(1, int(raw_depth))
+        except (TypeError, ValueError):
+            info["depth"] = 1
+    else:
+        info["depth"] = 1
+    for target, keys in {
+        "agent_path": ("agent_path", "agentPath"),
+        "agent_nickname": ("agent_nickname", "agentNickname"),
+        "role": ("agent_role", "role"),
+    }.items():
+        value = next((spawn.get(key) for key in keys if spawn.get(key)), "")
+        if value:
+            info[target] = str(value)
+    return info
+
+
+SKILL_NAME_RE = re.compile(r"(?m)^\s*-\s+([A-Za-z0-9][A-Za-z0-9_.:-]*):")
+
+
+def skill_names(value: Any) -> list[str]:
+    if isinstance(value, dict):
+        if isinstance(value.get("names"), list):
+            value = value["names"]
+        else:
+            value = value.get("body", "")
+    if isinstance(value, str):
+        values: list[Any] = SKILL_NAME_RE.findall(value)
+    elif isinstance(value, list):
+        values = value
+    else:
+        values = []
+    names: list[str] = []
+    for item in values:
+        if isinstance(item, dict):
+            item = item.get("name")
+        name = str(item).strip() if item is not None else ""
+        if name and name not in names:
+            names.append(name)
+    return names
+
+
+def skill_listing_from_record(record: dict[str, Any]) -> dict[str, Any] | None:
+    """Extract structured skill listings without matching ordinary message text."""
+    record_type = str(record.get("type", ""))
+    detail: Any = None
+    source = ""
+    names: list[str] = []
+    count: int | None = None
+    if record_type == "attachment":
+        attachment = record.get("attachment")
+        if not isinstance(attachment, dict) or attachment.get("type") != "skill_listing":
+            return None
+        names = skill_names(attachment.get("names"))
+        count = number_value(attachment.get("skillCount"))
+        detail = attachment
+        source = "attachment"
+    elif record_type == "world_state":
+        payload = record.get("payload")
+        state = payload.get("state") if isinstance(payload, dict) else None
+        if not isinstance(state, dict):
+            return None
+        for key in ("host_skills", "skills"):
+            listing = state.get(key)
+            extracted = skill_names(listing)
+            if extracted:
+                names = extracted
+                detail = {"type": "skill_listing", "source": key, "names": names}
+                source = key
+                break
+        if not names:
+            return None
+    elif record_type in {"event_msg", "response_item"}:
+        payload = record.get("payload")
+        if not isinstance(payload, dict) or payload.get("type") not in {"skill", "skills", "skill_listing"}:
+            return None
+        names = skill_names(payload.get("names") or payload.get("skills") or payload.get("content"))
+        count = number_value(payload.get("skillCount"))
+        detail = payload
+        source = "payload"
+        if not names and not count:
+            return None
+    else:
+        return None
+    return {
+        "names": names,
+        "count": count or len(names),
+        "source": source,
+        "detail": detail,
+    }
+
+
+def skill_event_from_record(record: dict[str, Any]) -> dict[str, Any] | None:
+    listing = skill_listing_from_record(record)
+    if not listing:
+        return None
+    names = listing["names"]
+    count = listing["count"]
+    text = ", ".join(names) if names else f"{count} skills available"
+    label = f"Skills · {count} available" if count else "Skills"
+    return new_event("skill", label, record, text=text, detail=listing["detail"])
 
 
 def new_event(kind: str, label: str, record: dict[str, Any], *, role: str = "", text: str = "",
@@ -382,6 +551,10 @@ def new_event(kind: str, label: str, record: dict[str, Any], *, role: str = "", 
 def parse_claude(record: dict[str, Any]) -> list[dict[str, Any]]:
     record_type = str(record.get("type", "unknown"))
     timestamp = event_timestamp(record)
+    if record_type == "attachment":
+        skill_event = skill_event_from_record(record)
+        if skill_event:
+            return [skill_event]
     if record_type in {"queue-operation", "file-history-snapshot"}:
         return [new_event("meta", record_type.replace("-", " "), record, detail=record, event_time=timestamp)]
     if record_type == "user":
@@ -432,6 +605,10 @@ def parse_codex(record: dict[str, Any]) -> list[dict[str, Any]]:
     outer_type = str(record.get("type", "unknown"))
     payload = record.get("payload")
     timestamp = event_timestamp(record)
+    if outer_type == "world_state":
+        skill_event = skill_event_from_record(record)
+        if skill_event:
+            return [skill_event]
     if outer_type == "session_meta":
         return [new_event("meta", "Session metadata", record, detail=payload or record, event_time=timestamp)]
     if outer_type == "turn_context":
@@ -577,7 +754,69 @@ def session_id(path: Path) -> str:
     return hashlib.sha1(str(path).encode("utf-8")).hexdigest()[:16]
 
 
-def make_name(provider: str, path: Path, records: list[dict[str, Any]]) -> str:
+SESSION_UUID_RE = re.compile(
+    r"(?i)([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})"
+)
+
+
+def resume_id_for(provider: str, path: Path, records: list[dict[str, Any]]) -> str:
+    """Find the native agent id used by a provider's resume command."""
+    if provider == "Claude Code":
+        return path.stem
+    if provider != "Codex":
+        return ""
+    for record in records:
+        if record.get("type") != "session_meta":
+            continue
+        payload = record.get("payload") if isinstance(record.get("payload"), dict) else {}
+        for value in (
+            payload.get("id"),
+            payload.get("session_id"),
+            payload.get("sessionId"),
+            record.get("session_id"),
+            record.get("id"),
+        ):
+            if value:
+                return str(value)
+    match = SESSION_UUID_RE.search(path.stem)
+    return match.group(1) if match else ""
+
+
+def claude_project_suffix(path: Path) -> str:
+    """Return the project path below the machine-specific home directory."""
+    project_key = path.parent.name.strip("-")
+    parts = project_key.split("-")
+    if len(parts) >= 3 and parts[0] in {"Users", "home"}:
+        return "/".join(parts[2:])
+    return ""
+
+
+def claude_subagent_from_path(path: Path) -> dict[str, Any]:
+    """Read Claude Code's sidecar metadata for a session under subagents/."""
+    if path.parent.name != "subagents" or not path.parent.parent.name:
+        return {}
+    info: dict[str, Any] = {
+        "parent_thread_id": path.parent.parent.name,
+        "depth": 1,
+    }
+    meta_path = path.with_suffix(".meta.json")
+    try:
+        metadata = json.loads(meta_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        metadata = {}
+    if isinstance(metadata, dict):
+        role = metadata.get("agentType") or metadata.get("agent_type") or metadata.get("role")
+        description = metadata.get("description")
+        if role:
+            info["role"] = str(role)
+        if description:
+            info["description"] = compact_text(description, 90)
+    return info
+
+
+def make_name(provider: str, path: Path, records: list[dict[str, Any]], subagent: dict[str, Any] | None = None) -> str:
+    if subagent:
+        return str(subagent.get("agent_nickname") or subagent.get("description") or subagent.get("role") or "Sub Agent")
     if provider == "Codex":
         for record in records[:20]:
             if record.get("type") == "session_meta":
@@ -585,6 +824,9 @@ def make_name(provider: str, path: Path, records: list[dict[str, Any]]) -> str:
                 if cwd:
                     return Path(cwd).name or cwd
     if provider == "Claude Code":
+        suffix = claude_project_suffix(path)
+        if suffix:
+            return suffix.replace("/", " / ")
         project = path.parent.name
         if project and project not in {"projects", "claude"}:
             return project.replace("-Users-", "").replace("-", " / ")
@@ -606,12 +848,30 @@ def parse_session(path: Path, include_events: bool = True) -> dict[str, Any]:
     summary_counts: dict[str, int] = {}
     usage_observations: list[dict[str, Any]] = []
     metadata: dict[str, str] = {}
+    subagent: dict[str, Any] = claude_subagent_from_path(path) if provider == "Claude Code" else {}
+    seen_skill_events: set[str] = set()
+    activity_timestamps: list[str] = []
     for record in read_records(path):
         record_count += 1
         if len(first_records) < 20:
             first_records.append(record)
+        record_timestamp = event_timestamp(record)
+        if record_timestamp:
+            activity_timestamps.append(record_timestamp)
         parsed_events = parser(record)
+        unique_events: list[dict[str, Any]] = []
+        for event in parsed_events:
+            if event["kind"] == "skill":
+                signature = json.dumps(event.get("detail") or event.get("text"), ensure_ascii=False, sort_keys=True, default=str)
+                if signature in seen_skill_events:
+                    continue
+                seen_skill_events.add(signature)
+            unique_events.append(event)
+        parsed_events = unique_events
         metadata.update(metadata_from_record(record))
+        discovered_subagent = subagent_from_record(record)
+        if discovered_subagent:
+            subagent.update(discovered_subagent)
         usage = token_usage_from_record(record)
         if usage:
             usage_observations.append(usage)
@@ -628,6 +888,7 @@ def parse_session(path: Path, include_events: bool = True) -> dict[str, Any]:
 
     timestamps = [item["timestamp"] for item in events if item.get("timestamp")]
     stat = path.stat()
+    resume_id = resume_id_for(provider, path, first_records)
     created = min(timestamps) if timestamps else datetime.fromtimestamp(stat.st_ctime, timezone.utc).isoformat()
     updated = max(timestamps) if timestamps else datetime.fromtimestamp(stat.st_mtime, timezone.utc).isoformat()
     # A file can be copied after a session ends, so mtime is a useful fallback,
@@ -636,21 +897,25 @@ def parse_session(path: Path, include_events: bool = True) -> dict[str, Any]:
     if file_updated > updated:
         updated = file_updated
 
-    counts = {"user": 0, "assistant": 0, "tool_call": 0, "tool_output": 0, "execution": 0, "unknown": 0, "meta": 0}
+    counts = {"user": 0, "assistant": 0, "tool_call": 0, "tool_output": 0, "execution": 0, "skill": 0, "unknown": 0, "meta": 0}
     counts.update(summary_counts)
     signals = signals_for(events)
     result = {
         "id": session_id(path),
-        "name": make_name(provider, path, first_records),
+        "resume_id": resume_id,
+        "claude_project_suffix": claude_project_suffix(path) if provider == "Claude Code" else "",
+        "name": make_name(provider, path, first_records, subagent),
         "provider": provider,
         "status": session_status(path),
         "path": str(path),
         "metadata": metadata,
+        "subagent": {"is_subagent": bool(subagent), **subagent},
         "created_at": created,
         "updated_at": updated,
         "size": stat.st_size,
         "record_count": record_count,
         "event_count": summary_event_count,
+        "work_seconds": active_work_seconds(activity_timestamps),
         "truncated": summary_event_count > len(events),
         "counts": counts,
         "tokens": token_summary(usage_observations),
@@ -670,17 +935,35 @@ def quick_session_summary(path: Path) -> dict[str, Any]:
     provider = provider_for(path)
     stat = path.stat()
     first_records: list[dict[str, Any]] = []
+    metadata: dict[str, str] = {}
+    subagent: dict[str, Any] = claude_subagent_from_path(path) if provider == "Claude Code" else {}
+    seen_skill_events: set[str] = set()
+    activity_timestamps: list[str] = []
     record_count = 0
-    counts = {"user": 0, "assistant": 0, "tool_call": 0, "tool_output": 0, "execution": 0, "unknown": 0, "meta": 0}
+    counts = {"user": 0, "assistant": 0, "tool_call": 0, "tool_output": 0, "execution": 0, "skill": 0, "unknown": 0, "meta": 0}
     try:
         with path.open("rb") as handle:
             for raw_line in handle:
                 record_count += 1
-                if len(first_records) < 20:
+                record_timestamp = timestamp_from_raw_line(raw_line)
+                if record_timestamp:
+                    activity_timestamps.append(record_timestamp)
+                if len(first_records) < 20 or any(marker in raw_line for marker in (b'"subagent"', b'"skill_listing"', b'"host_skills"')):
                     try:
                         record = json.loads(raw_line)
                         if isinstance(record, dict):
-                            first_records.append(record)
+                            if len(first_records) < 20:
+                                first_records.append(record)
+                            metadata.update(metadata_from_record(record))
+                            discovered_subagent = subagent_from_record(record)
+                            if discovered_subagent:
+                                subagent.update(discovered_subagent)
+                            skill_event = skill_event_from_record(record)
+                            if skill_event:
+                                signature = json.dumps(skill_event.get("detail") or skill_event.get("text"), ensure_ascii=False, sort_keys=True, default=str)
+                                if signature not in seen_skill_events:
+                                    seen_skill_events.add(signature)
+                                    counts["skill"] += 1
                     except (json.JSONDecodeError, UnicodeDecodeError):
                         pass
                 if provider == "Claude Code":
@@ -711,15 +994,20 @@ def quick_session_summary(path: Path) -> dict[str, Any]:
     updated = max(datetime.fromtimestamp(stat.st_mtime, timezone.utc).isoformat(), max(timestamps, default=created))
     return {
         "id": session_id(path),
-        "name": make_name(provider, path, first_records),
+        "resume_id": resume_id_for(provider, path, first_records),
+        "claude_project_suffix": claude_project_suffix(path) if provider == "Claude Code" else "",
+        "name": make_name(provider, path, first_records, subagent),
         "provider": provider,
         "status": session_status(path),
         "path": str(path),
+        "model": metadata.get("model", ""),
+        "subagent": {"is_subagent": bool(subagent), **subagent},
         "created_at": created,
         "updated_at": updated,
         "size": stat.st_size,
         "record_count": record_count,
         "event_count": sum(counts.values()),
+        "work_seconds": active_work_seconds(activity_timestamps),
         "truncated": False,
         "counts": counts,
         "referenced_files": [],

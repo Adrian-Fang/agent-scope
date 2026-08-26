@@ -3,22 +3,23 @@
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>Trace — Agent Session Analyzer</title>
+<title>Agent Scope — Local Session Viewer</title>
 <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
 
 </head>
-<body>
+<body data-share-token="{{ share_token or '' }}">
 <div class="app">
   <aside class="sidebar">
-    <div class="brand"><div class="brand-mark">↗</div><div><div class="brand-title">Trace</div><div class="brand-sub">Agent session archive</div></div></div>
+    <div class="brand"><div class="brand-mark">↗</div><div><div class="brand-title">Agent Scope</div><div class="brand-sub">Scan. Inspect. Carry.</div></div></div>
     <div class="side-label">Sources · <span id="session-count">0</span></div>
     <div class="source-nav"><button class="source-pill active" data-source="all">All</button><button class="source-pill" data-source="Codex">Codex</button><button class="source-pill" data-source="Claude Code">Claude</button></div>
     <div id="session-list" class="session-list"><div class="loading">Scanning local stores…</div></div>
     <div class="side-footer"><span>LOCAL ONLY</span><span id="scan-time">—</span></div>
   </aside>
   <main class="content">
-    <div class="topbar"><div class="crumb"><strong>Trace</strong><span>/</span><span>Session overview</span></div><div class="top-actions"><button id="refresh" class="icon-btn" title="Refresh sessions" aria-label="Refresh sessions">↻</button></div></div>
+    <div class="topbar"><div class="crumb"><strong>Agent Scope</strong><span>/</span><button id="crumb-overview" class="crumb-link" type="button">Session Overview</button><span id="crumb-separator" hidden>/</span><span id="crumb-session" class="crumb-current" hidden></span></div><div class="top-actions"><button id="refresh" class="icon-btn" title="Refresh sessions" aria-label="Refresh sessions">↻</button><button id="fork-session" class="icon-btn fork-btn" type="button" title="Fork session to another device" aria-label="Fork session to another device" disabled><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="18" r="3"></circle><circle cx="6" cy="6" r="3"></circle><circle cx="18" cy="6" r="3"></circle><path d="M6 9c0 5 2 8 6 9M18 9c0 5-2 8-6 9"></path></svg></button></div></div>
     <div id="app-root"><div class="loading">Loading session index…</div></div>
+    <footer class="site-footer"><span>Explore coding agent sessions on your machine — timelines, subagents, tool calls, usage, and cross-machine session transfer.</span><a href="https://github.com/Adrian-Fang/agent-scope" target="_blank" rel="noopener noreferrer">Adrian-Fang/agent-scope <span aria-hidden="true">↗</span></a></footer>
   </main>
 </div>
 <script src="{{ url_for('static', filename='app.js') }}"></script>
