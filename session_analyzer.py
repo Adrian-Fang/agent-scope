@@ -9,6 +9,7 @@ shapes, and keeps every unrecognized record available as raw JSON.
 from __future__ import annotations
 
 import argparse
+from collections import Counter
 import hashlib
 import html
 import json
@@ -108,6 +109,12 @@ def provider_for(path: Path) -> str:
     if ".claude" in path_text or "claude" in path_text.lower():
         return "Claude Code"
     return "Copilot"
+
+
+def session_status(path: Path) -> str:
+    """Classify the storage lifecycle without guessing from the timestamp."""
+    archived_markers = {"archived_sessions", "archived", "archive"}
+    return "archived" if any(part.lower() in archived_markers for part in path.parts) else "active"
 
 
 def discover_paths() -> list[Path]:
@@ -231,6 +238,132 @@ def record_text(record: dict[str, Any]) -> str:
     return ""
 
 
+CONTEXT_MARKERS = (
+    "<recommended_plugins>",
+    "<environment_context>",
+    "<permissions instructions>",
+    "<skill_listing>",
+    "<collaboration_mode>",
+    "<ide_opened_file>",
+)
+
+
+def is_context_injection(text: str) -> bool:
+    lowered = text.lower()
+    return any(marker in lowered for marker in CONTEXT_MARKERS)
+
+
+def number_value(value: Any) -> int | None:
+    try:
+        return int(value) if value is not None else None
+    except (TypeError, ValueError):
+        return None
+
+
+def normalize_token_usage(value: Any, *, context_window: Any = None, source: str = "") -> dict[str, Any] | None:
+    if not isinstance(value, dict):
+        return None
+    input_tokens = number_value(value.get("input_tokens"))
+    output_tokens = number_value(value.get("output_tokens"))
+    cached_input_tokens = number_value(value.get("cached_input_tokens", value.get("cache_read_input_tokens")))
+    reasoning_output_tokens = number_value(value.get("reasoning_output_tokens"))
+    total_tokens = number_value(value.get("total_tokens"))
+    if total_tokens is None and input_tokens is not None and output_tokens is not None:
+        total_tokens = input_tokens + output_tokens
+    if total_tokens is None and input_tokens is None and output_tokens is None:
+        return None
+    return {
+        "input": input_tokens or 0,
+        "output": output_tokens or 0,
+        "cached_input": cached_input_tokens or 0,
+        "reasoning_output": reasoning_output_tokens or 0,
+        "total": total_tokens or 0,
+        "context_tokens": total_tokens or 0,
+        "context_window": number_value(context_window),
+        "source": source,
+    }
+
+
+def token_usage_from_record(record: dict[str, Any]) -> dict[str, Any] | None:
+    """Read usage fields from Codex token_count events and Claude messages."""
+    payload = record.get("payload")
+    if isinstance(payload, dict):
+        info = payload.get("info")
+        if isinstance(info, dict):
+            context_window = info.get("model_context_window")
+            total = info.get("total_token_usage")
+            last = normalize_token_usage(info.get("last_token_usage"), context_window=context_window, source="Codex")
+            usage = normalize_token_usage(total, context_window=context_window, source="Codex")
+            if usage:
+                if last:
+                    usage["context_tokens"] = last.get("total", 0)
+                return usage
+            usage = last
+            if usage:
+                return usage
+    message = record.get("message")
+    if isinstance(message, dict):
+        usage = normalize_token_usage(message.get("usage"), context_window=record.get("model_context_window"), source="Claude Code")
+        if usage:
+            return usage
+    return normalize_token_usage(record.get("usage"), context_window=record.get("model_context_window"), source="Unknown")
+
+
+def token_summary(observations: list[dict[str, Any]]) -> dict[str, Any]:
+    if not observations:
+        return {"available": False, "observations": 0}
+    latest = observations[-1]
+    context_window = latest.get("context_window")
+    context_tokens = latest.get("context_tokens", latest.get("total", 0))
+    context_percent = None
+    if context_window and context_tokens is not None:
+        context_percent = round(context_tokens / context_window * 100, 1)
+    return {
+        "available": True,
+        "observations": len(observations),
+        "input": latest.get("input", 0),
+        "output": latest.get("output", 0),
+        "cached_input": latest.get("cached_input", 0),
+        "reasoning_output": latest.get("reasoning_output", 0),
+        "total": latest.get("total", 0),
+        "context_tokens": context_tokens,
+        "context_window": context_window,
+        "context_percent": context_percent,
+        "source": latest.get("source", ""),
+        "peak_total": max(item.get("total", 0) for item in observations),
+    }
+
+
+def session_readout(events: list[dict[str, Any]]) -> dict[str, str]:
+    user_messages = [event.get("text", "").strip() for event in events if event.get("kind") == "user" and event.get("text", "").strip()]
+    assistant_messages = [
+        event.get("text", "").strip()
+        for event in events
+        if event.get("kind") == "assistant"
+        and event.get("text", "").strip()
+        and "reasoning" not in event.get("label", "").lower()
+    ]
+    return {
+        "first_request": compact_text(user_messages[0], 520) if user_messages else "",
+        "last_response": compact_text(assistant_messages[-1], 520) if assistant_messages else "",
+    }
+
+
+def metadata_from_record(record: dict[str, Any]) -> dict[str, str]:
+    """Collect stable session context from Codex and Claude record shapes."""
+    payload = record.get("payload") if isinstance(record.get("payload"), dict) else {}
+    message = record.get("message") if isinstance(record.get("message"), dict) else {}
+    values = {
+        "workspace": payload.get("cwd") or record.get("cwd") or "",
+        "model": payload.get("model") or record.get("model") or message.get("model") or "",
+        "branch": payload.get("git_branch") or payload.get("gitBranch") or record.get("gitBranch") or record.get("git_branch") or "",
+        "version": payload.get("cli_version") or record.get("version") or "",
+        "origin": payload.get("originator") or record.get("entrypoint") or "",
+        "source": payload.get("source") or record.get("source") or "",
+    }
+    return {key: str(value) for key, value in values.items() if value}
+
+
 def new_event(kind: str, label: str, record: dict[str, Any], *, role: str = "", text: str = "",
               detail: Any = None, event_time: str | None = None) -> dict[str, Any]:
     return {
@@ -277,7 +410,8 @@ def parse_claude(record: dict[str, Any]) -> list[dict[str, Any]]:
             block_type = block.get("type")
             if block_type == "tool_use":
                 name = block.get("name") or "tool"
-                events.append(new_event("tool_call", f"Tool call · {name}", record, role="assistant",
+                kind = "execution" if str(name).lower() in {"bash", "shell", "exec", "exec_command"} else "tool_call"
+                events.append(new_event(kind, f"{('Command' if kind == 'execution' else 'Tool call')} · {name}", record, role="assistant",
                                         text=compact_text(block.get("input")), detail=block, event_time=timestamp))
             elif block_type == "text":
                 text_parts.append(full_text(block.get("text", "")))
@@ -304,6 +438,11 @@ def parse_codex(record: dict[str, Any]) -> list[dict[str, Any]]:
         return [new_event("meta", "Turn context", record, detail=payload or record, event_time=timestamp)]
     if outer_type == "event_msg" and isinstance(payload, dict):
         payload_type = str(payload.get("type", "event"))
+        if payload_type in {"user_message", "agent_message"}:
+            # Codex writes a second bookkeeping event for messages already
+            # present in response_item. Keep it as metadata without rendering
+            # the same long message twice in the main timeline.
+            return [new_event("meta", "Message event mirror", record, detail=payload, event_time=timestamp)]
         command = payload.get("command") or payload.get("cmd") or payload.get("command_line")
         if "exec" in payload_type or command:
             return [new_event("execution", payload_type.replace("_", " "), record,
@@ -318,15 +457,18 @@ def parse_codex(record: dict[str, Any]) -> list[dict[str, Any]]:
         payload_type = str(payload.get("type", "response"))
         if payload_type in {"message", "assistant_message"}:
             role = str(payload.get("role", "assistant"))
-            kind = "user" if role == "user" else "assistant" if role == "assistant" else "meta"
             content = payload.get("content", "")
             text = full_text(content)
-            return [new_event(kind, f"{role.title()} message", record, role=role, text=text,
+            context_message = role == "user" and is_context_injection(text)
+            kind = "meta" if context_message else "user" if role == "user" else "assistant" if role == "assistant" else "meta"
+            label = "Context injection" if context_message else f"{role.title()} message"
+            return [new_event(kind, label, record, role=role, text=text,
                               detail=payload if not text else None, event_time=timestamp)]
         if payload_type in {"function_call", "custom_tool_call", "tool_call"}:
             name = payload.get("name") or payload.get("function", "tool")
             arguments = payload.get("arguments", payload.get("input", payload.get("command", "")))
-            return [new_event("tool_call", f"Tool call · {name}", record,
+            kind = "execution" if str(name).lower() in {"bash", "shell", "exec", "exec_command"} else "tool_call"
+            return [new_event(kind, f"{('Command' if kind == 'execution' else 'Tool call')} · {name}", record,
                               text=compact_text(arguments), detail=payload, event_time=timestamp)]
         if payload_type in {"function_call_output", "custom_tool_call_output", "tool_output"}:
             output = payload.get("output", payload.get("result", payload))
@@ -385,34 +527,49 @@ def normalize_path(value: str) -> str:
     return value
 
 
-def signals_for(events: list[dict[str, Any]]) -> dict[str, list[str]]:
+def signals_for(events: list[dict[str, Any]]) -> dict[str, Any]:
     referenced: set[str] = set()
     modified: set[str] = set()
+    referenced_counts: Counter[str] = Counter()
+    modified_counts: Counter[str] = Counter()
+    command_counts: Counter[str] = Counter()
     commands: list[str] = []
     for event in events:
-        haystack = "\n".join(filter(None, [event.get("text", ""), full_text(event.get("detail")), full_text(event.get("raw"))]))
+        raw_preview = compact_text(event.get("raw"), 4000) if event.get("kind") == "unknown" else ""
+        haystack = "\n".join(filter(None, [event.get("text", ""), full_text(event.get("detail")), raw_preview]))
         for match in FILE_RE.findall(haystack):
             path = normalize_path(match)
             if len(path) > 2:
                 referenced.add(path)
+                referenced_counts[path] += 1
         if event["kind"] == "execution":
             command_text = event.get("text", "").strip()
             if command_text and command_text not in commands:
                 commands.append(command_text[:500])
+                command_counts[command_text[:500]] += 1
         else:
             for match in COMMAND_RE.finditer(event.get("text", "")):
                 command = match.group("command").strip()
                 if command not in commands:
                     commands.append(command[:500])
+                command_counts[command[:500]] += 1
         detail_text = full_text(event.get("detail")).lower()
         is_write = any(marker in detail_text for marker in ("edit", "write", "apply_patch", "patch", "delete", "replace", "create"))
         if event["kind"] in {"tool_call", "execution"} and is_write:
             for match in FILE_RE.findall(haystack):
-                modified.add(normalize_path(match))
+                path = normalize_path(match)
+                modified.add(path)
+                modified_counts[path] += 1
+    file_stats = {
+        "modified": [{"path": path, "count": count} for path, count in modified_counts.most_common()],
+        "referenced": [{"path": path, "count": count} for path, count in referenced_counts.most_common()],
+    }
     return {
         "referenced_files": sorted(item for item in referenced if item),
         "modified_files": sorted(item for item in modified if item),
         "commands": commands[:100],
+        "file_stats": file_stats,
+        "command_stats": [{"command": command, "count": count} for command, count in command_counts.most_common(100)],
     }
 
 
@@ -447,11 +604,17 @@ def parse_session(path: Path, include_events: bool = True) -> dict[str, Any]:
     record_count = 0
     summary_event_count = 0
     summary_counts: dict[str, int] = {}
+    usage_observations: list[dict[str, Any]] = []
+    metadata: dict[str, str] = {}
     for record in read_records(path):
         record_count += 1
         if len(first_records) < 20:
             first_records.append(record)
         parsed_events = parser(record)
+        metadata.update(metadata_from_record(record))
+        usage = token_usage_from_record(record)
+        if usage:
+            usage_observations.append(usage)
         summary_event_count += len(parsed_events)
         for event in parsed_events:
             summary_counts[event["kind"]] = summary_counts.get(event["kind"], 0) + 1
@@ -480,7 +643,9 @@ def parse_session(path: Path, include_events: bool = True) -> dict[str, Any]:
         "id": session_id(path),
         "name": make_name(provider, path, first_records),
         "provider": provider,
+        "status": session_status(path),
         "path": str(path),
+        "metadata": metadata,
         "created_at": created,
         "updated_at": updated,
         "size": stat.st_size,
@@ -488,6 +653,8 @@ def parse_session(path: Path, include_events: bool = True) -> dict[str, Any]:
         "event_count": summary_event_count,
         "truncated": summary_event_count > len(events),
         "counts": counts,
+        "tokens": token_summary(usage_observations),
+        "readout": session_readout(events),
         **signals,
     }
     if include_events:
@@ -546,6 +713,7 @@ def quick_session_summary(path: Path) -> dict[str, Any]:
         "id": session_id(path),
         "name": make_name(provider, path, first_records),
         "provider": provider,
+        "status": session_status(path),
         "path": str(path),
         "created_at": created,
         "updated_at": updated,
@@ -557,6 +725,7 @@ def quick_session_summary(path: Path) -> dict[str, Any]:
         "referenced_files": [],
         "modified_files": [],
         "commands": [],
+        "tokens": {"available": False, "observations": 0},
     }
 
 
@@ -573,6 +742,3 @@ def list_sessions() -> list[dict[str, Any]]:
 
 def build_index() -> dict[str, Path]:
     return {session_id(path): path for path in discover_paths()}
-
-
-

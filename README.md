@@ -35,3 +35,5 @@ SESSION_ROOTS=/path/to/sessions /Users/GeeF/base/bin/python main.py
 - `static/app.js`：页面交互
 
 工具只读本地 session，不会写回或修改源文件。未知事件会以 `Unknown` 类型保留，并可在时间线中展开原始预览。
+
+详情页会在源 session 提供数据时展示 token usage 和 context window；不同 agent 的存储字段不一致，缺失时会显示 `Not available`，不会用文本长度伪造 token 数。
